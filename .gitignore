@@ -1,0 +1,20 @@
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.ruff_cache/
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Raw Kaggle dataset & local reference PDFs
+rossmann-store-sales/
+rossmann-store-sales.zip
+*.pdf
+
+# OS / IDE artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
