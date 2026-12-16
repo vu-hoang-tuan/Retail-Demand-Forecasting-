@@ -73,8 +73,6 @@ class GramCache:
 
 def soft_threshold(u: np.ndarray, thresh: float) -> np.ndarray:
     """Proximal operator of thresh * ||w||_1: sign(u) * max(|u| - thresh, 0)."""
-    if thresh <= 0.0:
-        return u.copy()
     return np.sign(u) * np.maximum(np.abs(u) - thresh, 0.0)
 
 
@@ -103,7 +101,7 @@ class RegularizedLinearModel:
         return self.smooth_obj(w) + self.nonsmooth_obj(w)
 
     def prox(self, u: np.ndarray, step_size: float) -> np.ndarray:
-        return u
+        raise NotImplementedError
 
     def grad_mapping_norm(self, w: np.ndarray) -> float:
         g = self.smooth_grad(w)

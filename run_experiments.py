@@ -6,7 +6,7 @@ Main End-to-End Experimental Pipeline:
 Executes on the full Rossmann Store Sales dataset (~800k open-store training rows,
 3,432 engineered dense + sparse features):
   1. Leak-free chronological feature engineering & 48-day holdout split
-  2. Exact spectral precomputation of smoothness M and strong convexity m
+  2. Exact Gram matrix & eigenvalue spectrum precomputation of M and m
   3. Benchmark 1: Ridge Regression (Strongly-Convex Quadratic, horizon T = 2048)
   4. Benchmark 2: Lasso Regression (Composite Smooth Convex + l1, horizon T = 2047)
   5. Benchmark 3: Elastic Net Regression (Strongly-Convex Composite, horizon T = 2047)
@@ -21,7 +21,7 @@ import time
 import numpy as np
 import pandas as pd
 
-from src.features import build_rossmann_dataset
+from src.features import RossmannDataset, build_rossmann_dataset
 from src.metrics import evaluate_predictions
 from src.models import (
     ElasticNetModel,
@@ -43,7 +43,6 @@ from src.schedules import (
     chebyshev_schedule,
     constant_schedule,
     silver_convex_schedule,
-    silver_restarted_proximal_schedule,
     silver_strongly_convex_schedule,
 )
 
@@ -51,33 +50,15 @@ from src.schedules import (
 def summarize_run(
     res: OptimizationResult,
     model: RegularizedLinearModel,
-    ds,
-    use_best_checkpoint: bool = True,
+    ds: RossmannDataset,
 ) -> tuple[dict, np.ndarray]:
-    """Evaluate optimization metrics and 48-day holdout retail forecasting accuracy."""
-    w_eval = res.w_best_checkpoint if (use_best_checkpoint and not res.diverged) else res.w_final
+    """Evaluate optimization metrics at best checkpoint and 48-day holdout retail forecasting accuracy."""
+    w_eval = res.w_best_checkpoint
+    z_val_open = ds.y_offset + model.predict_centered(ds.X_val_open, w_eval)
+    val_pred, f_metrics = evaluate_predictions(z_val_open, ds.val_meta_all, ds.val_sales_all)
 
-    if res.diverged:
-        val_pred = np.zeros(len(ds.val_meta_all), dtype=np.float64)
-        f_metrics = {
-            "RMSPE": float("nan"),
-            "RMSE": float("nan"),
-            "MAE": float("nan"),
-            "Log_RMSE": float("nan"),
-            "Log_R2": float("nan"),
-        }
-        final_gap = float("inf")
-        final_gnorm = float("inf")
-        sparsity_pct = 0.0
-    else:
-        z_val_open = ds.y_offset + model.predict_centered(ds.X_val_open, w_eval)
-        val_pred, f_metrics = evaluate_predictions(z_val_open, ds.val_meta_all, ds.val_sales_all)
-        # Checkpoint objective gap (or final iterate gap)
-        chk_indices = [i for i, flag in enumerate(res.is_checkpoint) if flag]
-        best_idx = min(chk_indices, key=lambda idx: res.objectives[idx]) if use_best_checkpoint else -1
-        final_gap = float(res.obj_gaps[best_idx])
-        final_gnorm = float(res.grad_norms[best_idx])
-        sparsity_pct = 100.0 * float(np.mean(np.abs(w_eval) < 1e-8))
+    chk_indices = [i for i, flag in enumerate(res.is_checkpoint) if flag]
+    best_idx = min(chk_indices, key=lambda idx: res.objectives[idx])
 
     row = {
         "Model": model.name,
@@ -87,14 +68,13 @@ def summarize_run(
         "Kappa": model.kappa,
         "Iterations": res.total_iterations,
         "Time_sec": res.total_compute_sec,
-        "Final_Obj_Gap": final_gap,
-        "Grad_Norm": final_gnorm,
-        "Sparsity_Pct": sparsity_pct,
+        "Final_Obj_Gap": float(res.obj_gaps[best_idx]),
+        "Grad_Norm": float(res.grad_norms[best_idx]),
+        "Sparsity_Pct": 100.0 * float(np.mean(np.abs(w_eval) < 1e-8)),
         "Val_RMSPE": f_metrics["RMSPE"],
         "Val_RMSE": f_metrics["RMSE"],
         "Val_MAE": f_metrics["MAE"],
         "Val_Log_R2": f_metrics.get("Log_R2", float("nan")),
-        "Diverged": res.diverged,
     }
     return row, val_pred
 
@@ -134,7 +114,7 @@ def extract_plot_series(
 
     return [
         {
-            "label": res.solver_name + (" [DIVERGED]" if res.diverged else ""),
+            "label": res.solver_name,
             "x": xs,
             "y": ys,
             "color": color,
@@ -159,7 +139,7 @@ def main() -> None:
 
     # 1. Feature Engineering
     print("\n[1/6] Building leak-free Rossmann sparse design matrices (48-day holdout)...")
-    ds = build_rossmann_dataset(data_dir, val_days=48, standardize_numeric=True)
+    ds = build_rossmann_dataset(data_dir, val_days=48)
     print(
         f"  -> Train open rows : {ds.X_train.shape[0]:,} x {ds.X_train.shape[1]:,} features "
         f"(nnz = {ds.X_train.nnz:,}, density = {100.0 * ds.X_train.nnz / (ds.X_train.shape[0] * ds.X_train.shape[1]):.2f}%)"
@@ -167,7 +147,7 @@ def main() -> None:
     print(f"  -> Val total rows  : {len(ds.val_meta_all):,} (open: {ds.X_val_open.shape[0]:,}, cutoff > {ds.cutoff_date.date()})")
     print(f"  -> Test total rows : {len(ds.test_meta_all):,} (open: {ds.X_test_open.shape[0]:,})")
 
-    # 2. Spectral & Gram Precomputation
+    # 2. Gram & Eigenvalue Spectrum Precomputation
     print("\n[2/6] Precomputing exact Hessian Gram matrix & eigenvalue spectrum...")
     gram = GramCache.from_data(ds.X_train, ds.y_train_centered)
     pos_eigs = gram.eigvals[gram.eigvals > 1e-12]
@@ -345,7 +325,7 @@ def main() -> None:
     svg_blocks.append(svg3)
 
     # -------------------------------------------------------------------------
-    # 5. Benchmark 3: Elastic Net (Strongly-Convex Composite + Chebyshev Failure)
+    # 5. Benchmark 3: Elastic Net (Strongly-Convex Composite)
     # -------------------------------------------------------------------------
     print("\n[5/6] Running Benchmark 3: Elastic Net (Strongly-Convex Composite Optimization)...")
     enet = ElasticNetModel(gram, lambda_1=1.5e-5, lambda_2=5e-4)
@@ -371,13 +351,6 @@ def main() -> None:
         ),
         run_precomputed_gd(
             enet,
-            silver_restarted_proximal_schedule(T_enet, enet.M, enet.m),
-            w_star=w_enet_star,
-            f_star=f_enet_star,
-            eval_every=4,
-        ),
-        run_precomputed_gd(
-            enet,
             chebyshev_schedule(T_enet, enet.M, enet.m, cycle_len=64),
             w_star=w_enet_star,
             f_star=f_enet_star,
@@ -393,29 +366,24 @@ def main() -> None:
     ]
     record_traces(enet_runs)
 
-    best_enet_silver_w = enet_runs[1].w_best_checkpoint
     for r in enet_runs:
         row, vpred = summarize_run(r, enet, ds)
         summary_rows.append(row)
         val_preds_by_key[f"ElasticNet::{r.solver_name}"] = vpred
-        if "Silver Proximal" in r.solver_name and not r.diverged:
-            if row["Final_Obj_Gap"] <= enet.objective(best_enet_silver_w) - f_enet_star + 1e-15:
-                best_enet_silver_w = r.w_best_checkpoint
         print(
             f"     * {r.solver_name:<34} | gap={row['Final_Obj_Gap']:.3e} | "
-            f"sparsity={row['Sparsity_Pct']:.1f}% | Val RMSPE={row['Val_RMSPE']:.4f} | div={row['Diverged']}"
+            f"sparsity={row['Sparsity_Pct']:.1f}% | Val RMSPE={row['Val_RMSPE']:.4f}"
         )
 
     enet_series = []
     enet_series.extend(extract_plot_series(enet_runs[0], PALETTE["constant"]))
     enet_series.extend(extract_plot_series(enet_runs[1], PALETTE["silver"], checkpoints_only_overlay=True))
-    enet_series.extend(extract_plot_series(enet_runs[2], PALETTE["silver_restart"], checkpoints_only_overlay=True))
-    enet_series.extend(extract_plot_series(enet_runs[3], PALETTE["chebyshev"], dashed=True))
-    enet_series.extend(extract_plot_series(enet_runs[4], PALETTE["momentum"], dashed=True))
+    enet_series.extend(extract_plot_series(enet_runs[2], PALETTE["chebyshev"], dashed=True))
+    enet_series.extend(extract_plot_series(enet_runs[3], PALETTE["momentum"], dashed=True))
     svg4 = render_convergence_svg(
         fig_dir / "04_elastic_net_convergence.svg",
         title=f"Benchmark 3: Elastic Net Proximal GD (kappa = {enet.kappa:,.0f}, l1 = 1.5e-5, l2 = 5e-4)",
-        subtitle="Silver Proximal Schedules accelerate cleanly, whereas Chebyshev stepsizes break under proximal soft-thresholding",
+        subtitle="Silver Proximal Schedule accelerates cleanly across dyadic checkpoints while Chebyshev spikes violently",
         series_list=enet_series,
         y_label="Composite Suboptimality F(w_t) - F(w*)",
     )
@@ -476,7 +444,7 @@ def main() -> None:
         val_preds_by_key[f"Huber::{r.solver_name}"] = vpred
         print(
             f"     * {r.solver_name:<34} | gap={row['Final_Obj_Gap']:.3e} | "
-            f"Val RMSPE={row['Val_RMSPE']:.4f} | div={row['Diverged']} | time={row['Time_sec']:.2f}s"
+            f"Val RMSPE={row['Val_RMSPE']:.4f} | time={row['Time_sec']:.2f}s"
         )
 
     huber_series = []
@@ -527,18 +495,14 @@ def main() -> None:
     traces_df.to_csv(traces_csv, index=False)
 
     # Generate Kaggle test submission using the best Silver-optimized model on validation RMSPE
-    valid_silver_rows = summary_df[
-        summary_df["Solver"].str.contains("Silver") & (~summary_df["Diverged"])
-    ].sort_values("Val_RMSPE")
+    valid_silver_rows = summary_df[summary_df["Solver"].str.contains("Silver")].sort_values("Val_RMSPE")
     best_model_label = valid_silver_rows.iloc[0]["Model"]
     best_solver_label = valid_silver_rows.iloc[0]["Solver"]
 
-    # Map back to best weights
     candidate_weights = {
         (ridge.name, ridge_runs[1].solver_name): (ridge, ridge_runs[1].w_best_checkpoint),
         (lasso.name, lasso_runs[1].solver_name): (lasso, lasso_runs[1].w_best_checkpoint),
         (enet.name, enet_runs[1].solver_name): (enet, enet_runs[1].w_best_checkpoint),
-        (enet.name, enet_runs[2].solver_name): (enet, enet_runs[2].w_best_checkpoint),
         (huber.name, huber_runs[1].solver_name): (huber, huber_runs[1].w_best_checkpoint),
     }
     chosen_model, chosen_w = candidate_weights[(best_model_label, best_solver_label)]
@@ -569,8 +533,10 @@ def main() -> None:
 
     print("\n" + "=" * 78)
     print(f"DONE in {time.perf_counter() - t_global:.1f}s!")
-    print(f"  * Best Silver Forecast Model : {best_model_label} [{best_solver_label}] "
-          f"(Val RMSPE = {valid_silver_rows.iloc[0]['Val_RMSPE']:.4f})")
+    print(
+        f"  * Best Silver Forecast Model : {best_model_label} [{best_solver_label}] "
+        f"(Val RMSPE = {valid_silver_rows.iloc[0]['Val_RMSPE']:.4f})"
+    )
     print(f"  * Summary Table              : {summary_csv}")
     print(f"  * Convergence Traces         : {traces_csv}")
     print(f"  * Kaggle Test Submission     : {sub_path} ({len(sub_df):,} rows)")

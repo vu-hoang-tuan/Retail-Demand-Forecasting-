@@ -21,7 +21,6 @@ class OptimizationResult:
     model_name: str
     w_final: np.ndarray
     w_best_checkpoint: np.ndarray
-    diverged: bool
     total_iterations: int
     total_compute_sec: float
 
@@ -39,29 +38,27 @@ class OptimizationResult:
 def _eval_gap(
     model: RegularizedLinearModel,
     w: np.ndarray,
-    w_star: np.ndarray | None,
-    f_star: float | None,
+    w_star: np.ndarray,
+    f_star: float | None = None,
 ) -> tuple[float, float, float]:
     obj = model.objective(w)
-    if isinstance(model, RidgeModel) and w_star is not None:
+    if isinstance(model, RidgeModel):
         gap = model.exact_suboptimality(w, w_star)
-    elif f_star is not None:
-        gap = max(0.0, obj - f_star)
     else:
-        gap = float("nan")
+        assert f_star is not None
+        gap = max(0.0, obj - f_star)
 
-    dist_sq = float(np.dot(w - w_star, w - w_star)) if w_star is not None else float("nan")
+    dist_sq = float(np.dot(w - w_star, w - w_star))
     return obj, gap, dist_sq
 
 
 def run_precomputed_gd(
     model: RegularizedLinearModel,
     schedule: StepsizeSchedule,
-    w0: np.ndarray | None = None,
-    w_star: np.ndarray | None = None,
+    w_star: np.ndarray,
     f_star: float | None = None,
+    w0: np.ndarray | None = None,
     eval_every: int = 1,
-    divergence_norm_cap: float = 1e10,
 ) -> OptimizationResult:
     """
     Execute pure Gradient Descent or Proximal Gradient Descent (ISTA) using ONLY
@@ -84,12 +81,10 @@ def run_precomputed_gd(
         model_name=model.name,
         w_final=w.copy(),
         w_best_checkpoint=w.copy(),
-        diverged=False,
         total_iterations=0,
         total_compute_sec=0.0,
     )
 
-    # Record initial state t = 0
     obj0, gap0, dist0 = _eval_gap(model, w, w_star, f_star)
     gnorm0 = model.grad_mapping_norm(w)
     res.iters.append(0)
@@ -110,24 +105,10 @@ def run_precomputed_gd(
         t_start = time.perf_counter()
         g = model.smooth_grad(w)
         w_cand = w - alpha_t * g
-        if model.is_composite:
-            w_next = model.prox(w_cand, alpha_t)
-        else:
-            w_next = w_cand
+        w = model.prox(w_cand, alpha_t) if model.is_composite else w_cand
         cum_time += time.perf_counter() - t_start
 
         step_num = t + 1
-        w_norm = float(np.linalg.norm(w_next))
-        if (not np.all(np.isfinite(w_next))) or (w_norm > divergence_norm_cap):
-            res.diverged = True
-            res.total_iterations = step_num
-            res.total_compute_sec = cum_time
-            break
-
-        w = w_next
-        res.total_iterations = step_num
-        res.total_compute_sec = cum_time
-
         is_chk = step_num in checkpoint_set
         should_log = is_chk or (step_num == horizon) or (eval_every > 0 and step_num % eval_every == 0)
 
@@ -149,22 +130,24 @@ def run_precomputed_gd(
 
     res.w_final = w.copy()
     res.w_best_checkpoint = w_best_chk
+    res.total_iterations = horizon
+    res.total_compute_sec = cum_time
     return res
 
 
 def run_momentum_baseline(
     model: RegularizedLinearModel,
     horizon: int,
-    w0: np.ndarray | None = None,
-    w_star: np.ndarray | None = None,
+    w_star: np.ndarray,
     f_star: float | None = None,
+    w0: np.ndarray | None = None,
     eval_every: int = 1,
 ) -> OptimizationResult:
     """
     Reference momentum-based accelerated solver (uses internal state / auxiliary sequence y_t):
-    - Unconstrained & m > 0 : Nesterov's Constant-Step AGD (beta = (sqrt(kappa)-1)/(sqrt(kappa)+1))
-    - Composite & m > 0     : V-FISTA (strongly convex FISTA)
-    - m == 0                : Classic FISTA (Beck & Teboulle 2009, t_{k+1} = (1 + sqrt(1 + 4 t_k^2))/2)
+    - Smooth & m > 0    : Nesterov's Constant-Step AGD (beta = (sqrt(kappa)-1)/(sqrt(kappa)+1))
+    - Composite & m > 0 : V-FISTA (strongly convex FISTA)
+    - Composite & m == 0: Classic FISTA (Beck & Teboulle 2009, t_{k+1} = (1 + sqrt(1 + 4 t_k^2))/2)
     """
     w = np.zeros(model.n_features, dtype=np.float64) if w0 is None else w0.astype(np.float64).copy()
     y_aux = w.copy()
@@ -172,11 +155,13 @@ def run_momentum_baseline(
 
     if model.m > 0.0:
         sqrt_k = math.sqrt(model.kappa)
-        fixed_beta = (sqrt_k - 1.0) / (sqrt_k + 1.0)
+        fixed_beta: float | None = (sqrt_k - 1.0) / (sqrt_k + 1.0)
         solver_name = "V-FISTA (Momentum)" if model.is_composite else "Nesterov AGD (Momentum)"
-    else:
+    elif model.is_composite:
         fixed_beta = None
-        solver_name = "FISTA (Momentum)" if model.is_composite else "Nesterov Convex AGD"
+        solver_name = "FISTA (Momentum)"
+    else:
+        raise ValueError("Momentum baseline requires m > 0 or a composite model (FISTA).")
 
     t_k = 1.0
 
@@ -185,7 +170,6 @@ def run_momentum_baseline(
         model_name=model.name,
         w_final=w.copy(),
         w_best_checkpoint=w.copy(),
-        diverged=False,
         total_iterations=0,
         total_compute_sec=0.0,
     )
@@ -223,9 +207,6 @@ def run_momentum_baseline(
         y_aux = y_next
 
         step_num = t + 1
-        res.total_iterations = step_num
-        res.total_compute_sec = cum_time
-
         is_dyadic = ((step_num & (step_num - 1)) == 0) or (((step_num + 1) & step_num) == 0)
         should_log = is_dyadic or (step_num == horizon) or (eval_every > 0 and step_num % eval_every == 0)
 
@@ -246,4 +227,6 @@ def run_momentum_baseline(
 
     res.w_final = w.copy()
     res.w_best_checkpoint = w_best
+    res.total_iterations = horizon
+    res.total_compute_sec = cum_time
     return res

@@ -26,20 +26,19 @@ Với $\kappa \approx 20.000$:
 
 ## 2. Cấu trúc thư mục & Thứ tự đọc code dễ hiểu nhất
 
-Bạn nên đọc theo đúng thứ tự đánh số từ `(1)` đến `(6)` dưới đây:
+Bạn nên đọc theo đúng thứ tự đánh số từ `(1)` đến `(5)` dưới đây:
 
 ```text
 C:\Users\LENOVO\Downloads\ML\
 ├── src/
 │   ├── schedules.py           # (1) ĐỌC ĐẦU TIÊN: Công thức sinh bước nhảy Silver, Chebyshev, Constant
-│   ├── spectral.py            # (2) Tiền tính toán hằng số trơn M = lambda_max(X^T X / N) + lambda_2
-│   ├── models.py              # (3) 4 mô hình: Ridge, Lasso, ElasticNet, Huber-L2 & toán tử Proximal
-│   ├── optimizers.py          # (4) Vòng lặp GD / Proximal GD thuần túy vs Nesterov / FISTA
-│   ├── features.py            # (5) Trích xuất 3.432 đặc trưng Rossmann chống leak (chân trời 48 ngày)
+│   ├── models.py              # (2) GramCache (tính M = lambda_max(X^T X / N) + lambda_2) & 4 mô hình: Ridge, Lasso, ElasticNet, Huber-L2
+│   ├── optimizers.py          # (3) Vòng lặp GD / Proximal GD thuần túy vs Nesterov / FISTA
+│   ├── features.py            # (4) Trích xuất 3.432 đặc trưng Rossmann chống leak (chân trời 48 ngày)
 │   ├── metrics.py             #     Độ đo RMSPE chuẩn Kaggle Rossmann, RMSE, MAE, R^2
 │   └── plotting.py            #     Engine vẽ biểu đồ vector SVG & xuất HTML dashboard
 ├── tests/
-│   └── test_silver_theory.py  # (6) Unit tests kiểm chứng định lý toán học của cả 3 bài báo
+│   └── test_silver_theory.py  # (5) Unit tests kiểm chứng định lý của 3 bài báo & các module hệ thống
 ├── run_experiments.py         # Script chạy toàn bộ pipeline từ dữ liệu thô -> kết quả & biểu đồ
 └── results/
     ├── dashboard.html         # Mở file này bằng trình duyệt để xem toàn bộ bảng & 6 đồ thị!

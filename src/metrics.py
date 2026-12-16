@@ -49,17 +49,13 @@ def evaluate_predictions(
     y_true_sales: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict[str, float]]:
     """
-    Convert log1p(Sales) predictions on open rows (or full rows) into actual Sales,
+    Convert log1p(Sales) predictions on open-store rows into full-horizon Sales,
     enforcing Sales = 0 whenever Open == 0.
     """
     open_flag = np.asarray(df_meta["Open"].values, dtype=np.float64) > 0.5
     sales_pred = np.zeros(len(df_meta), dtype=np.float64)
-    if len(z_pred_open) == len(df_meta):
-        raw_sales = np.expm1(np.clip(z_pred_open, 0.0, 14.0))
-        sales_pred = np.where(open_flag, np.maximum(0.0, raw_sales), 0.0)
-    else:
-        raw_sales = np.expm1(np.clip(z_pred_open, 0.0, 14.0))
-        sales_pred[open_flag] = np.maximum(0.0, raw_sales)
+    raw_sales = np.expm1(np.clip(z_pred_open, 0.0, 14.0))
+    sales_pred[open_flag] = np.maximum(0.0, raw_sales)
 
     metrics: dict[str, float] = {}
     if y_true_sales is not None:
@@ -71,6 +67,5 @@ def evaluate_predictions(
         if np.any(open_pos):
             z_true = np.log1p(y_true_sales[open_pos])
             z_hat = np.log1p(sales_pred[open_pos])
-            metrics["Log_RMSE"] = rmse(z_true, z_hat)
             metrics["Log_R2"] = r2_score_np(z_true, z_hat)
     return sales_pred, metrics

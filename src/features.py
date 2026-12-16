@@ -2,7 +2,7 @@
 Leak-free Rossmann Store Sales feature engineering pipeline.
 
 Constructs a high-dimensional sparse CSR design matrix combining:
-1. Exact calendar-aligned multi-week sales lags (49, 56, 63, 84, 364 days — all >= 49 days
+1. Exact calendar-aligned multi-week sales lags (49, 56, 63, 70, 84, 182, 364 days — all >= 49 days
    so they are 100% observed across the entire 48-day validation and Kaggle test horizons).
 2. Historical store & (Store, DayOfWeek, Promo) empirical-Bayes target profiles fit strictly
    on the training split (Date <= cutoff_date).
@@ -34,19 +34,14 @@ class RossmannDataset:
     X_train: sparse.csr_matrix
     y_train_centered: np.ndarray
     y_offset: float
-    train_sales_raw: np.ndarray
-    train_meta: pd.DataFrame
 
     X_val_open: sparse.csr_matrix
-    y_val_open_centered: np.ndarray
     val_sales_all: np.ndarray
     val_meta_all: pd.DataFrame
 
     X_test_open: sparse.csr_matrix
     test_meta_all: pd.DataFrame
 
-    feature_names: list[str]
-    n_dense_features: int
     cutoff_date: pd.Timestamp
 
 
@@ -74,7 +69,6 @@ def _compute_promo2_active(df: pd.DataFrame) -> np.ndarray:
 def build_rossmann_dataset(
     data_dir: str | Path,
     val_days: int = 48,
-    standardize_numeric: bool = True,
 ) -> RossmannDataset:
     """
     Build leak-free chronological train / validation / test matrices from Rossmann CSVs.
@@ -216,9 +210,10 @@ def build_rossmann_dataset(
     lag_missing_flags: dict[int, np.ndarray] = {}
     for L in lag_days:
         raw_lag = grid_shift(log_sales_grid, -L, default_val=np.nan)
-        miss = np.isnan(raw_lag).astype(np.float64)
-        lag_arrays[L] = np.where(np.isnan(raw_lag), fallback_lag, raw_lag)
-        lag_missing_flags[L] = miss
+        is_nan = np.isnan(raw_lag)
+        lag_arrays[L] = np.where(is_nan, fallback_lag, raw_lag)
+        if L in (49, 364):
+            lag_missing_flags[L] = is_nan.astype(np.float64)
 
     lag_recent_4wk_mean = 0.25 * (lag_arrays[49] + lag_arrays[56] + lag_arrays[63] + lag_arrays[70])
     lag_recent_momentum = lag_arrays[49] - lag_arrays[84]
@@ -328,22 +323,16 @@ def build_rossmann_dataset(
     for sh in ("a", "b", "c"):
         binary_cols[f"StateHoliday_{sh}"] = (full["StateHoliday"].values == sh).astype(np.float64)
 
-    num_names = list(numeric_cols.keys())
-    bin_names = list(binary_cols.keys())
-
-    X_num = np.column_stack([numeric_cols[k] for k in num_names])
-    X_bin = np.column_stack([binary_cols[k] for k in bin_names])
+    X_num = np.column_stack(list(numeric_cols.values()))
+    X_bin = np.column_stack(list(binary_cols.values()))
 
     # Standardize continuous features using ONLY fit_mask rows (zero leakage)
-    if standardize_numeric:
-        num_mean = X_num[fit_mask].mean(axis=0)
-        num_std = X_num[fit_mask].std(axis=0)
-        num_std = np.where(num_std < 1e-8, 1.0, num_std)
-        X_num = (X_num - num_mean) / num_std
+    num_mean = X_num[fit_mask].mean(axis=0)
+    num_std = X_num[fit_mask].std(axis=0)
+    num_std = np.where(num_std < 1e-8, 1.0, num_std)
+    X_num = (X_num - num_mean) / num_std
 
     X_dense = np.hstack([X_num, X_bin])
-    dense_names = num_names + bin_names
-    n_dense = X_dense.shape[1]
 
     # Build sparse Store fixed effects (1,115 stores) + Store x Promo (1,115) + Store x Saturday (1,115)
     n_rows = len(full)
@@ -365,13 +354,6 @@ def build_rossmann_dataset(
         shape=(n_rows, n_unique_stores),
     )
 
-    sparse_names = (
-        [f"Store_{i}" for i in range(1, n_unique_stores + 1)]
-        + [f"Store_{i}_x_Promo" for i in range(1, n_unique_stores + 1)]
-        + [f"Store_{i}_x_Saturday" for i in range(1, n_unique_stores + 1)]
-    )
-    feature_names = dense_names + sparse_names
-
     X_all = sparse.hstack(
         [sparse.csr_matrix(X_dense), ohe_store, ohe_store_promo, ohe_store_sat],
         format="csr",
@@ -380,11 +362,9 @@ def build_rossmann_dataset(
     # Extract train (open & positive sales), validation, and test splits
     train_rows = np.flatnonzero(fit_mask)
     X_train = X_all[train_rows]
-    train_sales_raw = full.loc[train_rows, "Sales"].values.astype(np.float64)
-    y_train_log = np.log1p(train_sales_raw)
+    y_train_log = np.log1p(full.loc[train_rows, "Sales"].values.astype(np.float64))
     y_offset = float(np.mean(y_train_log))
     y_train_centered = y_train_log - y_offset
-    train_meta = full.loc[train_rows, ["Store", "Date", "DayOfWeek", "Open", "Promo", "Sales"]].reset_index(drop=True)
 
     # Validation split (preserve full validation rows for official RMSPE including closed stores)
     val_all_rows = np.flatnonzero(full["Split"].values == "val")
@@ -392,7 +372,6 @@ def build_rossmann_dataset(
     val_sales_all = val_meta_all["Sales"].values.astype(np.float64)
     val_open_submask = val_meta_all["Open"].values > 0.5
     X_val_open = X_all[val_all_rows[val_open_submask]]
-    y_val_open_centered = np.log1p(np.maximum(0.0, val_sales_all[val_open_submask])) - y_offset
 
     # Kaggle test split (sorted back by test Id 1..41088!)
     test_all_rows = np.flatnonzero(full["Split"].values == "test")
@@ -408,15 +387,10 @@ def build_rossmann_dataset(
         X_train=X_train,
         y_train_centered=y_train_centered,
         y_offset=y_offset,
-        train_sales_raw=train_sales_raw,
-        train_meta=train_meta,
         X_val_open=X_val_open,
-        y_val_open_centered=y_val_open_centered,
         val_sales_all=val_sales_all,
         val_meta_all=val_meta_all,
         X_test_open=X_test_open,
         test_meta_all=test_meta_all,
-        feature_names=feature_names,
-        n_dense_features=n_dense,
         cutoff_date=cutoff_date,
     )

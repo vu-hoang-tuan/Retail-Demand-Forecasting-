@@ -3,17 +3,15 @@ Precomputed Gradient Descent Stepsize Schedules.
 
 Implements exact deterministic schedules from:
 1. Constant Stepsize Folklore:
-   - Smooth convex: alpha_t = 1 / M
-   - Strongly convex: alpha_t = 2 / (M + m)  (or 1 / M for proximal GD)
+   - Smooth convex & proximal GD: alpha_t = 1 / M
+   - Strongly convex vanilla GD:  alpha_t = 2 / (M + m)
 2. Chebyshev Stepsize Schedule (Young 1953) with Lebedev-Finogenov (1971)
    recursive stability permutation for m-strongly convex, M-smooth quadratics.
-3. Strongly-Convex Silver Stepsize Schedule (Altschuler & Parrilo 2023, Part I,
+3. Strongly-Convex Silver Stepsize Schedule (Altschuler & Parrilo 2023a, Part I,
    arXiv:2309.07879): O(kappa^{log_rho 2} log(1/eps)) without momentum.
-4. Smooth-Convex & Proximal Silver Stepsize Schedule (Altschuler & Parrilo 2023,
+4. Smooth-Convex & Proximal Silver Stepsize Schedule (Altschuler & Parrilo 2023b,
    Part II, arXiv:2309.16530; Bok & Altschuler 2025, COLT, arXiv:2412.05497):
    alpha_t = (1 + rho^{nu(t+1) - 1}) / M, achieving O(n^{-log_2 rho}) ~ O(n^{-1.2716}).
-5. Restarted (Periodic) Proximal Silver Stepsize Schedule (Bok & Altschuler 2025,
-   Corollary 2): O(kappa^{log_rho 2} log(1/eps)) for strongly convex composite problems.
 """
 
 from __future__ import annotations
@@ -22,9 +20,7 @@ import math
 import numpy as np
 
 
-SILVER_RATIO: float = 1.0 + math.sqrt(2.0)                 # rho = 1 + sqrt(2) ~ 2.41421356
-SILVER_RATE_EXP: float = math.log(SILVER_RATIO, 2.0)       # log_2(rho) ~ 1.27155343
-SILVER_KAPPA_EXP: float = math.log(2.0, SILVER_RATIO)      # log_rho(2) ~ 0.78644001
+SILVER_RATIO: float = 1.0 + math.sqrt(2.0)  # rho = 1 + sqrt(2) ~ 2.41421356
 
 
 @dataclass
@@ -32,7 +28,7 @@ class StepsizeSchedule:
     """Precomputed sequence of gradient descent step sizes {alpha_t}_{t=0}^{T-1}."""
     name: str
     stepsizes: np.ndarray
-    checkpoints: list[int]          # Iteration counts (1-indexed) where multi-step bounds peak
+    checkpoints: list[int]          # Iteration counts (1-indexed) where multi-step bounds hold
     M: float
     m: float = 0.0
     theoretical_bound: dict[int, float] | None = None  # Checkpoint -> guaranteed contraction/rate
@@ -141,12 +137,6 @@ def _silver_strongly_convex_dyadic_sequences(
     b_seq = np.empty(max_k + 1, dtype=np.float64)
     tau_seq = np.empty(max_k + 1, dtype=np.float64)
 
-    if kappa == 1.0:
-        a_seq.fill(1.0 / M)
-        b_seq.fill(1.0 / M)
-        tau_seq.fill(0.0)
-        return a_seq, b_seq, tau_seq
-
     # Base case j = 0 (n = 2^0 = 1): y_1 = z_1 = 1 / kappa, xi_0 = 1 - 1 / kappa
     z_curr = 1.0 / kappa
     xi_curr = (kappa - 1.0) / kappa
@@ -180,140 +170,47 @@ def silver_strongly_convex_schedule(
     m: float,
 ) -> StepsizeSchedule:
     """
-    Strongly-Convex Silver Stepsize Schedule (Altschuler & Parrilo 2023a, Section 3).
-
-    For power-of-2 horizon n = 2^k, constructs h^{(2^k)} explicitly:
+    Strongly-Convex Silver Stepsize Schedule (Altschuler & Parrilo 2023a, Section 3)
+    for dyadic horizon n = 2^k:
       - step t in {0, ..., 2^k - 2}: a_{2^{nu(t+1) + 1}}
       - final step t = 2^k - 1:      b_{2^k}
-    For arbitrary integer horizon, concatenates dyadic blocks corresponding to the
-    binary expansion of `horizon` (from largest power of 2 to smallest), as prescribed
-    in Section 1.1.3 ("Dependence on horizon") of Altschuler & Parrilo (2023a).
     """
-    if horizon < 1:
-        raise ValueError("horizon must be >= 1")
+    if horizon < 1 or (horizon & (horizon - 1)) != 0:
+        raise ValueError(f"silver_strongly_convex_schedule requires power-of-2 horizon 2^k, got {horizon}")
     if m <= 0.0:
         raise ValueError("silver_strongly_convex_schedule requires m > 0")
 
-    max_k = horizon.bit_length()
-    a_seq, b_seq, tau_seq = _silver_strongly_convex_dyadic_sequences(max_k, M=M, m=m)
+    k = horizon.bit_length() - 1
+    a_seq, b_seq, tau_seq = _silver_strongly_convex_dyadic_sequences(k, M=M, m=m)
 
-    blocks: list[np.ndarray] = []
-    checkpoints: list[int] = []
-    bounds: dict[int, float] = {}
+    if k == 0:
+        steps = np.array([b_seq[0]], dtype=np.float64)
+        checkpoints = [1]
+    else:
+        steps = np.empty(horizon, dtype=np.float64)
+        for t in range(horizon - 1):
+            steps[t] = a_seq[two_adic_valuation(t + 1) + 1]
+        steps[horizon - 1] = b_seq[k]
+        checkpoints = [1 << sub_k for sub_k in range(1, k + 1)]
 
-    rem = horizon
-    cum_steps = 0
-    cum_tau = 1.0
-
-    # Decompose horizon into descending powers of 2
-    for k in range(max_k, -1, -1):
-        block_len = 1 << k
-        if rem >= block_len:
-            if k == 0:
-                blk = np.array([b_seq[0]], dtype=np.float64)
-            else:
-                blk = np.empty(block_len, dtype=np.float64)
-                for t in range(block_len - 1):
-                    nu = two_adic_valuation(t + 1)
-                    blk[t] = a_seq[nu + 1]
-                blk[block_len - 1] = b_seq[k]
-
-                # Also record intermediate power-of-2 sub-horizons inside the largest block
-                if cum_steps == 0:
-                    for sub_k in range(1, k):
-                        sub_n = 1 << sub_k
-                        checkpoints.append(sub_n)
-
-            blocks.append(blk)
-            cum_steps += block_len
-            cum_tau *= float(tau_seq[k])
-            checkpoints.append(cum_steps)
-            bounds[cum_steps] = cum_tau
-            rem -= block_len
-
-    steps = np.concatenate(blocks)
     return StepsizeSchedule(
         name="Silver Strongly-Convex (Part I)",
-        stepsizes=steps,
-        checkpoints=sorted(set(checkpoints)),
-        M=M,
-        m=m,
-        theoretical_bound=bounds,
-    )
-
-
-def silver_restarted_proximal_schedule(
-    horizon: int,
-    M: float,
-    m: float,
-) -> StepsizeSchedule:
-    """
-    Restarted (Periodic) Proximal Silver Schedule for strongly convex composite
-    optimization (Bok & Altschuler 2025, Corollary 2).
-
-    Picks dyadic cycle length n* = 2^{k*} - 1 = Theta(kappa^{log_rho 2}) such that
-    each cycle contracts squared distance to optimum by at least factor 1/4, and
-    repeats the cycle periodically.
-    """
-    if horizon < 1:
-        raise ValueError("horizon must be >= 1")
-    if m <= 0.0:
-        return silver_convex_schedule(horizon=horizon, M=M, proximal_bound=True)
-
-    kappa = M / m
-    # Theorem 1 + strong convexity: ||x_n - x*||^2 <= [rho * sqrt(2) * kappa / (4 * rho^k - 2)] ||x_0 - x*||^2
-    # Choose smallest k* >= 1 achieving contraction <= 0.25 per cycle (capped so at least 1 cycle fits if possible)
-    k_star = 1
-    while (SILVER_RATIO * math.sqrt(2.0) * kappa) / (4.0 * (SILVER_RATIO ** k_star) - 2.0) > 0.25:
-        if ((1 << (k_star + 1)) - 1) > horizon:
-            break
-        k_star += 1
-
-    cycle_len = (1 << k_star) - 1
-    base_cycle = silver_convex_schedule(cycle_len, M=M, proximal_bound=True).stepsizes
-
-    n_full_cycles = horizon // cycle_len
-    remainder = horizon % cycle_len
-
-    pieces: list[np.ndarray] = [base_cycle] * n_full_cycles
-    if remainder > 0:
-        # Fill remainder with largest fitting dyadic Silver sub-schedules
-        rem = remainder
-        while rem > 0:
-            sub_k = rem.bit_length()
-            if (1 << sub_k) - 1 > rem:
-                sub_k -= 1
-            sub_len = max(1, (1 << sub_k) - 1)
-            pieces.append(base_cycle[:sub_len])
-            rem -= sub_len
-
-    steps = np.concatenate(pieces)[:horizon]
-    checkpoints: list[int] = []
-    pos = 0
-    for p in pieces:
-        pos += len(p)
-        if pos <= horizon:
-            checkpoints.append(pos)
-
-    return StepsizeSchedule(
-        name=f"Silver Proximal Restarted (n*={cycle_len})",
         stepsizes=steps,
         checkpoints=checkpoints,
         M=M,
         m=m,
+        theoretical_bound={horizon: float(tau_seq[k])},
     )
 
 
 def _lebedev_finogenov_permutation(n: int) -> np.ndarray:
     """
     Construct a numerically stable permutation of {0, 1, ..., n-1} for Chebyshev
-    roots. Uses exact Lebedev-Finogenov (1971) recursive pairing when n is a power
-    of 2, and bit-reversal interleaving otherwise.
+    roots using Lebedev-Finogenov (1971) recursive pairing.
     """
     if n <= 1:
         return np.zeros(n, dtype=np.int32)
 
-    # Next power of 2 >= n
     p2 = 1 << (n - 1).bit_length()
     perm = [0]
     size = 1
@@ -325,8 +222,7 @@ def _lebedev_finogenov_permutation(n: int) -> np.ndarray:
         perm = next_perm
         size *= 2
 
-    arr = np.array([x for x in perm if x < n], dtype=np.int32)
-    return arr
+    return np.array([x for x in perm if x < n], dtype=np.int32)
 
 
 def chebyshev_schedule(
@@ -341,66 +237,37 @@ def chebyshev_schedule(
 
     Note: Provably optimal O(sqrt(kappa) log(1/eps)) on unconstrained quadratics,
     but provably NON-CONTRACTIVE / DIVERGENT on general smooth convex objectives
-    (e.g. Huber loss) and proximal objectives (Altschuler & Parrilo 2023a, Footnote 5;
-    Bok & Altschuler 2025, Section 1).
+    (e.g. Huber loss) and proximal objectives (Altschuler & Parrilo 2023a, Footnote 5).
     """
     if horizon < 1:
         raise ValueError("horizon must be >= 1")
     if m <= 0.0:
         raise ValueError("chebyshev_schedule requires m > 0")
 
-    def build_block(deg: int) -> tuple[np.ndarray, float]:
+    def build_block(deg: int) -> np.ndarray:
         j = np.arange(deg, dtype=np.float64)
         roots = 0.5 * (M + m) + 0.5 * (M - m) * np.cos((2.0 * j + 1.0) * np.pi / (2.0 * deg))
         perm = _lebedev_finogenov_permutation(deg)
-        blk_steps = 1.0 / roots[perm]
-        sqrt_k = math.sqrt(M / m)
-        q = (sqrt_k - 1.0) / (sqrt_k + 1.0)
-        # ||x_deg - x*|| <= [2 q^deg / (1 + q^{2 deg})] ||x_0 - x*||
-        rate_sq = (2.0 * (q ** deg) / (1.0 + (q ** (2 * deg)))) ** 2
-        return blk_steps, rate_sq
-
-    blocks: list[np.ndarray] = []
-    checkpoints: list[int] = []
-    bounds: dict[int, float] = {}
+        return 1.0 / roots[perm]
 
     if cycle_len is not None and cycle_len > 0:
-        blk, r_sq = build_block(cycle_len)
+        blk = build_block(cycle_len)
         n_full = horizon // cycle_len
         rem = horizon % cycle_len
-        cum_tau = 1.0
-        for c in range(1, n_full + 1):
-            blocks.append(blk)
-            checkpoints.append(c * cycle_len)
-            cum_tau *= r_sq
-            bounds[c * cycle_len] = cum_tau
+        blocks = [blk] * n_full
+        checkpoints = [c * cycle_len for c in range(1, n_full + 1)]
         if rem > 0:
-            rem_blk, rem_r = build_block(rem)
-            blocks.append(rem_blk)
+            blocks.append(build_block(rem))
             checkpoints.append(horizon)
-            bounds[horizon] = cum_tau * rem_r
+        steps = np.concatenate(blocks)
     else:
-        # Decompose into powers of 2 so intermediate dyadic checkpoints are exact Chebyshev polynomials!
-        rem = horizon
-        cum_steps = 0
-        cum_tau = 1.0
-        for k in range(horizon.bit_length(), -1, -1):
-            deg = 1 << k
-            if rem >= deg:
-                blk, r_sq = build_block(deg)
-                blocks.append(blk)
-                cum_steps += deg
-                cum_tau *= r_sq
-                checkpoints.append(cum_steps)
-                bounds[cum_steps] = cum_tau
-                rem -= deg
+        steps = build_block(horizon)
+        checkpoints = [horizon]
 
-    steps = np.concatenate(blocks)
     return StepsizeSchedule(
         name="Chebyshev (Young 1953)",
         stepsizes=steps,
         checkpoints=checkpoints,
         M=M,
         m=m,
-        theoretical_bound=bounds,
     )

@@ -4,8 +4,7 @@ Dependency-free publication-grade SVG chart engine and HTML report builder.
 Produces sharp vector SVG plots for:
 1. Fractal Silver Stepsize Schedules (Strongly-Convex vs Smooth-Convex)
 2. Convergence suboptimality trajectories (full non-monotone sawtooth + dyadic envelope)
-3. Hessian eigenvalue spectrum of Rossmann retail feature matrix
-4. Rossmann daily retail sales forecast vs actual holdout demand
+3. Rossmann daily retail sales forecast vs actual holdout demand
 """
 
 from __future__ import annotations
@@ -17,13 +16,9 @@ import numpy as np
 
 PALETTE = {
     "silver": "#D95F02",        # Vivid Vermilion/Orange for Silver Stepsize
-    "silver_restart": "#E7298A",# Magenta for Restarted Silver Proximal
     "constant": "#4D4D4D",      # Charcoal for Constant GD / ISTA
     "chebyshev": "#7570B3",     # Slate Purple for Chebyshev
     "momentum": "#1B9E77",      # Emerald Teal for Nesterov / FISTA
-    "theory": "#B2182B",        # Deep Crimson dashed theoretical bound
-    "actual": "#1F2937",        # Dark Navy for Actual Sales
-    "forecast": "#D95F02",      # Silver-GD Forecast
 }
 
 
@@ -419,28 +414,22 @@ def build_html_dashboard(
     dataset_stats: dict,
 ) -> None:
     """Generate a self-contained HTML dashboard embedding summary metrics & vector SVG plots."""
-    rows_html = []
-    for r in summary_rows:
-        status_badge = (
-            '<span style="color:#B91C1C;font-weight:700;">DIVERGED</span>'
-            if r["Diverged"]
-            else '<span style="color:#047857;font-weight:600;">Converged</span>'
-        )
-        rows_html.append(
-            "<tr>"
-            f"<td><b>{escape(str(r['Model']))}</b></td>"
-            f"<td>{escape(str(r['Solver']))}</td>"
-            f"<td>{r['Kappa']:.1f}</td>"
-            f"<td>{r['Iterations']}</td>"
-            f"<td>{r['Time_sec']:.3f}s</td>"
-            f"<td>{r['Final_Obj_Gap']:.3e}</td>"
-            f"<td>{r['Grad_Norm']:.3e}</td>"
-            f"<td><b>{r['Val_RMSPE']:.4f}</b></td>"
-            f"<td>{r['Val_RMSE']:,.1f}</td>"
-            f"<td>{r['Val_MAE']:,.1f}</td>"
-            f"<td>{status_badge}</td>"
-            "</tr>"
-        )
+    rows_html = [
+        "<tr>"
+        f"<td><b>{escape(str(r['Model']))}</b></td>"
+        f"<td>{escape(str(r['Solver']))}</td>"
+        f"<td>{r['Kappa']:.1f}</td>"
+        f"<td>{r['Iterations']}</td>"
+        f"<td>{r['Time_sec']:.3f}s</td>"
+        f"<td>{r['Final_Obj_Gap']:.3e}</td>"
+        f"<td>{r['Grad_Norm']:.3e}</td>"
+        f"<td>{r['Sparsity_Pct']:.1f}%</td>"
+        f"<td><b>{r['Val_RMSPE']:.4f}</b></td>"
+        f"<td>{r['Val_RMSE']:,.1f}</td>"
+        f"<td>{r['Val_MAE']:,.1f}</td>"
+        "</tr>"
+        for r in summary_rows
+    ]
 
     charts_html = "\n".join(
         f'<div style="margin: 24px 0; background:#fff; padding:16px; border-radius:10px; box-shadow:0 1px 4px rgba(0,0,0,0.08);">{svg}</div>'
@@ -481,7 +470,7 @@ def build_html_dashboard(
     <thead>
       <tr>
         <th>Model</th><th>Optimizer / Schedule</th><th>&kappa;</th><th>Iters</th><th>Time</th>
-        <th>F(w) - F*</th><th>||Grad Map||</th><th>Val RMSPE</th><th>Val RMSE</th><th>Val MAE</th><th>Status</th>
+        <th>F(w) - F*</th><th>||Grad Map||</th><th>Sparsity</th><th>Val RMSPE</th><th>Val RMSE</th><th>Val MAE</th>
       </tr>
     </thead>
     <tbody>
